@@ -1,284 +1,1087 @@
-import io, os, re, shutil, subprocess, tempfile, zipfile, time
+import io
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
-import streamlit as st
-import pandas as pd
-from docx import Document
-from docx.enum.text import WD_COLOR_INDEX
-from docx.oxml.ns import qn
-from pypdf import PdfReader, PdfWriter
 
-st.set_page_config(page_title="Excel to Borrower PDF", page_icon="📄", layout="wide")
-st.title("Excel to Borrower PDF Automation")
-st.caption("Upload one Excel file and one Word template. One PDF is created per row and all PDFs are also combined.")
+import pandas as pd
+import streamlit as st
+from docx import Document
+from docx.enum.text import WD_BREAK
+from docx.oxml.ns import qn
+from docxcompose.composer import Composer
+
+
+# ============================================================
+# STREAMLIT PAGE
+# ============================================================
+
+st.set_page_config(
+    page_title="Excel to Combined Borrower PDF",
+    page_icon="📄",
+    layout="wide",
+)
+
+st.title("Excel to Combined Borrower PDF")
+st.caption(
+    "Upload one Excel file and one Word template. "
+    "The application creates only one combined PDF."
+)
+
+
+# ============================================================
+# DEFAULT EXCEL TO WORD MAPPING
+# ============================================================
 
 DEFAULT_LABELS = {
     "Borrower Name": "Borrower Name:",
     "Borrower address:": "Borrower address:",
+    "Borrower Address": "Borrower address:",
     "City": "City",
     "State": "State",
     "Pincode": "Pincode",
+    "Occupation": "Occupation",
     "Occupation   ": "Occupation",
     "Loan Agreement": "Loan Agreement:",
     "End Use of the Loan:": "End Use of the Loan:",
+    "End Use of the Loan": "End Use of the Loan:",
     "Asset Details": "Asset Details",
     "Asset Type": "Asset  Type",
     "Financed Amount": "Financed  Amount",
     "Original Loan Tenure": "Original Loan Tenure",
     "Customer IRR%(all inclusive)": "Customer IRR%(all inclusive)",
     "ID no:": "ID no:",
+    "ID no": "ID no:",
     "Photograph": "Photograph:",
     "PAN": "PAN (Mandatory):",
     "Date of birth": "Date of birth",
 }
 
-def clean(v):
-    if pd.isna(v): return ""
-    if hasattr(v, "strftime") and not isinstance(v, str):
-        try: return v.strftime("%d-%m-%Y")
-        except Exception: pass
-    if isinstance(v, float) and v.is_integer(): return str(int(v))
-    return str(v).strip()
 
-def safe_name(v):
-    s = re.sub(r'[\\/:*?"<>|]+', '_', clean(v)).strip(' ._')
-    return (s[:120] or "Borrower")
+# These fields require a colon after the label.
+COLON_FIELDS = {
+    "City",
+    "State",
+    "Pincode",
+    "Asset Details",
+    "Asset Type",
+    "Financed Amount",
+    "Original Loan Tenure",
+    "Customer IRR%(all inclusive)",
+    "Date of birth",
+}
+
+
+# These Excel columns contain Yes/No values.
+YES_NO_COLUMNS = {
+    "Loan Agreement",
+    "Photograph",
+}
+
+
+# These columns must not be added as normal text.
+SKIP_COLUMNS = {
+    "Borrower",
+}
+
+
+# ============================================================
+# BASIC HELPERS
+# ============================================================
+
+def clean(value):
+    """Safely convert an Excel value to display text."""
+
+    if value is None or pd.isna(value):
+        return ""
+
+    if isinstance(value, pd.Timestamp):
+        return value.strftime("%d-%m-%Y")
+
+    if hasattr(value, "strftime") and not isinstance(value, str):
+        try:
+            return value.strftime("%d-%m-%Y")
+        except Exception:
+            pass
+
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+
+    return str(value).strip()
+
 
 def iter_paragraphs(parent):
-    for p in parent.paragraphs: yield p
+    """Return all paragraphs, including paragraphs inside tables."""
+
+    for paragraph in parent.paragraphs:
+        yield paragraph
+
     for table in parent.tables:
         for row in table.rows:
             for cell in row.cells:
                 yield from iter_paragraphs(cell)
 
-def remove_yellow(doc):
-    for p in iter_paragraphs(doc):
-        for run in p.runs:
-            run.font.highlight_color = None
-            rPr = run._element.get_or_add_rPr()
-            for tag in (qn('w:highlight'), qn('w:shd')):
-                for el in list(rPr.findall(tag)):
-                    rPr.remove(el)
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                tcPr = cell._tc.get_or_add_tcPr()
-                for el in list(tcPr.findall(qn('w:shd'))): tcPr.remove(el)
 
-def normalize_template_checkboxes(doc):
-    """Convert the template's Symbol-font 0x7F glyphs to stable Unicode empty boxes."""
-    for paragraph in iter_paragraphs(doc):
+def paragraph_text(paragraph):
+    return "".join(run.text for run in paragraph.runs)
+
+
+# ============================================================
+# FORMATTING HELPERS
+# ============================================================
+
+def remove_yellow_highlighting(document):
+    """
+    Remove yellow highlighting and yellow run shading.
+    Table borders and general formatting remain unchanged.
+    """
+
+    for paragraph in iter_paragraphs(document):
         for run in paragraph.runs:
-            syms = run._element.findall('.//' + qn('w:sym'))
-            if syms:
-                for sym in syms:
-                    run._element.remove(sym)
-                run.text = '☐'
-                run.font.name = 'DejaVu Sans'
+            run.font.highlight_color = None
 
-def mark_yes_no(paragraph, label, value):
-    full = ''.join(r.text for r in paragraph.runs)
-    if label.lower() not in full.lower() or 'yes' not in full.lower() or 'no' not in full.lower():
-        return False
-    choice = clean(value).strip().lower()
-    if not choice:
-        return False
-    yes_selected = choice in {'yes','y','true','1','selected','applicable'}
-    no_selected = choice in {'no','n','false','0','not selected','not applicable','na','n/a'}
-    if not (yes_selected or no_selected):
-        return False
-    previous = ''
-    changed = False
-    for run in paragraph.runs:
-        if run.text in {'☐','☑','☒'}:
-            if 'yes' in previous.lower():
-                run.text = '☑' if yes_selected else '☐'; changed=True
-            elif re.search(r'(?i)\bno\b', previous):
-                run.text = '☑' if no_selected else '☐'; changed=True
-            run.font.name = 'DejaVu Sans'
-        elif run.text.strip():
-            previous = run.text
-    return changed
+            run_properties = run._element.get_or_add_rPr()
 
-def mark_choice(paragraph, label, value, choices):
-    full = ''.join(r.text for r in paragraph.runs)
-    if label.lower() not in full.lower():
-        return False
-    selected = clean(value).strip().lower().replace('_',' ').replace('-',' ')
-    if not selected:
-        return False
-    previous = ''
-    changed = False
-    for run in paragraph.runs:
-        if run.text in {'☐','☑','☒'}:
-            prev_norm = previous.lower().replace('-',' ')
-            matched = next((c for c in choices if c.lower().replace('-',' ') in prev_norm), None)
-            if matched:
-                run.text = '☑' if selected == matched.lower().replace('-',' ') or (selected=='other' and matched.lower()=='others') else '☐'
-                run.font.name = 'DejaVu Sans'; changed=True
-        elif run.text.strip():
-            previous = run.text
-    return changed
+            highlights = list(
+                run_properties.findall(qn("w:highlight"))
+            )
+
+            for highlight in highlights:
+                run_properties.remove(highlight)
+
+            shadings = list(
+                run_properties.findall(qn("w:shd"))
+            )
+
+            for shading in shadings:
+                fill = shading.get(qn("w:fill"))
+
+                if fill and fill.upper() in {
+                    "FFFF00",
+                    "FFF2CC",
+                    "FFEB9C",
+                    "FFFF99",
+                    "YELLOW",
+                }:
+                    run_properties.remove(shading)
+
+
+def normalize_template_checkboxes(document):
+    """
+    Replace old Symbol-font checkbox objects with stable Unicode boxes.
+
+    Empty checkbox: ☐
+    Selected checkbox: ☑
+    """
+
+    for paragraph in iter_paragraphs(document):
+        for run in paragraph.runs:
+            symbol_elements = run._element.findall(
+                ".//" + qn("w:sym")
+            )
+
+            if not symbol_elements:
+                continue
+
+            for symbol in symbol_elements:
+                parent = symbol.getparent()
+
+                if parent is not None:
+                    parent.remove(symbol)
+
+            run.text = "☐"
+            run.font.name = "DejaVu Sans"
+
+            run_properties = run._element.get_or_add_rPr()
+            run_fonts = run_properties.get_or_add_rFonts()
+
+            run_fonts.set(qn("w:ascii"), "DejaVu Sans")
+            run_fonts.set(qn("w:hAnsi"), "DejaVu Sans")
+            run_fonts.set(qn("w:eastAsia"), "DejaVu Sans")
+
+
+def set_checkbox_font(run):
+    run.font.name = "DejaVu Sans"
+
+    run_properties = run._element.get_or_add_rPr()
+    run_fonts = run_properties.get_or_add_rFonts()
+
+    run_fonts.set(qn("w:ascii"), "DejaVu Sans")
+    run_fonts.set(qn("w:hAnsi"), "DejaVu Sans")
+    run_fonts.set(qn("w:eastAsia"), "DejaVu Sans")
+
 
 def ensure_colon_after_label(paragraph, label):
-    """Add a colon to a label only when the template does not already contain one."""
-    full = ''.join(r.text for r in paragraph.runs)
-    m = re.search(re.escape(label), full, flags=re.I)
-    if not m:
+    """
+    Add a colon after a label when the original template
+    does not already have a colon.
+    """
+
+    full_text = paragraph_text(paragraph)
+
+    match = re.search(
+        re.escape(label),
+        full_text,
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
         return
-    tail = full[m.end():]
-    if re.match(r'\s*:', tail):
+
+    text_after_label = full_text[match.end():]
+
+    if re.match(r"\s*:", text_after_label):
         return
+
     for run in paragraph.runs:
-        m2 = re.search(re.escape(label), run.text, flags=re.I)
-        if m2:
-            end=m2.end(); run.text=run.text[:end] + ':' + run.text[end:]
+        run_match = re.search(
+            re.escape(label),
+            run.text,
+            flags=re.IGNORECASE,
+        )
+
+        if run_match:
+            end_position = run_match.end()
+
+            run.text = (
+                run.text[:end_position]
+                + ":"
+                + run.text[end_position:]
+            )
+
             return
 
-def append_after_label(paragraph, label, value, used_key, key):
-    if not value or key in used_key: return False
-    full = ''.join(r.text for r in paragraph.runs)
-    if label.lower() not in full.lower(): return False
-    if key in {'City','State','Pincode','Asset Details','Asset Type','Financed Amount','Original Loan Tenure','Customer IRR%(all inclusive)','Date of birth'}:
-        ensure_colon_after_label(paragraph, label)
-        full = ''.join(r.text for r in paragraph.runs)
-    # Prefer the run containing the full label to preserve layout and formatting.
+
+# ============================================================
+# CHECKBOX SELECTION
+# ============================================================
+
+def normalized_choice(value):
+    return (
+        clean(value)
+        .lower()
+        .replace("_", " ")
+        .replace("-", " ")
+        .strip()
+    )
+
+
+def mark_yes_no(paragraph, label, value):
+    """
+    Select Yes or No without removing the other checkbox.
+
+    Example:
+    Yes ☑   NO ☐
+    """
+
+    full_text = paragraph_text(paragraph)
+
+    if label.lower() not in full_text.lower():
+        return False
+
+    if "yes" not in full_text.lower():
+        return False
+
+    if not re.search(r"\bno\b", full_text, flags=re.IGNORECASE):
+        return False
+
+    choice = normalized_choice(value)
+
+    # If Excel is blank, keep the original checkboxes unchanged.
+    if not choice:
+        return False
+
+    yes_values = {
+        "yes",
+        "y",
+        "true",
+        "1",
+        "selected",
+        "applicable",
+    }
+
+    no_values = {
+        "no",
+        "n",
+        "false",
+        "0",
+        "not selected",
+        "not applicable",
+        "na",
+        "n/a",
+    }
+
+    yes_selected = choice in yes_values
+    no_selected = choice in no_values
+
+    if not yes_selected and not no_selected:
+        return False
+
+    previous_text = ""
+    changed = False
+
     for run in paragraph.runs:
-        pos = run.text.lower().find(label.lower())
-        if pos >= 0:
-            end = pos + len(label)
-            # Keep punctuation attached to the label: City: VALUE, not City VALUE:.
-            suffix = run.text[end:]
-            cm = re.match(r'\s*:', suffix)
-            if cm:
-                end += cm.end()
-            if value.lower() not in run.text.lower():
-                run.text = run.text[:end] + " " + value + run.text[end:]
-                run.font.highlight_color = None
-            used_key.add(key); return True
-    # If Word split the label across runs, append immediately to the paragraph.
-    r = paragraph.add_run(" " + value)
-    r.bold = False; r.underline = False; r.font.highlight_color = None
-    used_key.add(key); return True
+        current_text = run.text.strip()
 
-def fill_docx(template_path, row, out_path, mapping):
-    doc = Document(template_path)
-    remove_yellow(doc)
-    normalize_template_checkboxes(doc)
-    used = set()
-    # Replace mail-merge style tokens first, including «Header», <<Header>>, {{Header}}.
-    tokens = {}
-    for col in row.index:
-        val = clean(row[col])
-        tokens.update({f"«{col}»": val, f"<<{col}>>": val, f"{{{{{col}}}}}": val})
-    if 'SRNO' not in row.index:
-        tokens['«SRNO»'] = clean(row.name + 1)
-    for p in iter_paragraphs(doc):
-        for run in p.runs:
-            for token, val in tokens.items():
+        if current_text in {"☐", "☑", "☒", "□", "■"}:
+            previous_lower = previous_text.lower()
+
+            if "yes" in previous_lower:
+                run.text = "☑" if yes_selected else "☐"
+                set_checkbox_font(run)
+                changed = True
+
+            elif re.search(
+                r"\bno\b",
+                previous_text,
+                flags=re.IGNORECASE,
+            ):
+                run.text = "☑" if no_selected else "☐"
+                set_checkbox_font(run)
+                changed = True
+
+        elif current_text:
+            previous_text = current_text
+
+    return changed
+
+
+def mark_occupation(paragraph, label, value):
+    """
+    Select one Occupation option.
+
+    Supported Excel values:
+    Salaried
+    Self-employed
+    Self employed
+    Others
+    Other
+    """
+
+    full_text = paragraph_text(paragraph)
+
+    if label.lower() not in full_text.lower():
+        return False
+
+    choice = normalized_choice(value)
+
+    # Blank Excel value means template stays unchanged.
+    if not choice:
+        return False
+
+    aliases = {
+        "salaried": "salaried",
+        "self employed": "self employed",
+        "selfemployed": "self employed",
+        "others": "others",
+        "other": "others",
+    }
+
+    selected_choice = aliases.get(choice, choice)
+
+    previous_text = ""
+    changed = False
+
+    for run in paragraph.runs:
+        current_text = run.text.strip()
+
+        if current_text in {"☐", "☑", "☒", "□", "■"}:
+            previous_normalized = (
+                previous_text
+                .lower()
+                .replace("-", " ")
+                .strip()
+            )
+
+            option = None
+
+            if "self employed" in previous_normalized:
+                option = "self employed"
+            elif "salaried" in previous_normalized:
+                option = "salaried"
+            elif "others" in previous_normalized:
+                option = "others"
+
+            if option:
+                run.text = (
+                    "☑"
+                    if selected_choice == option
+                    else "☐"
+                )
+
+                set_checkbox_font(run)
+                changed = True
+
+        elif current_text:
+            previous_text = current_text
+
+    return changed
+
+
+# ============================================================
+# TEXT INSERTION
+# ============================================================
+
+def replace_tokens(document, row):
+    """
+    Replace token formats such as:
+
+    «Borrower Name»
+    <<Borrower Name>>
+    {{Borrower Name}}
+    """
+
+    replacements = {}
+
+    for column in row.index:
+        value = clean(row[column])
+
+        replacements[f"«{column}»"] = value
+        replacements[f"<<{column}>>"] = value
+        replacements[f"{{{{{column}}}}}"] = value
+
+    for paragraph in iter_paragraphs(document):
+        for run in paragraph.runs:
+            for token, value in replacements.items():
                 if token in run.text:
-                    run.text = run.text.replace(token, val)
+                    run.text = run.text.replace(token, value)
                     run.font.highlight_color = None
-    # Replace tokens that Word has split across several runs.
-    for p in iter_paragraphs(doc):
-        full = ''.join(r.text for r in p.runs)
-        for token, val in tokens.items():
-            if token in full and token != val:
-                new_text = full.replace(token, val)
-                if p.runs:
-                    p.runs[0].text = new_text
-                    for extra in p.runs[1:]: extra.text = ''
-                break
-    # Fill labels in document order while retaining the template's tables, spacing and emphasis.
-    yes_no_columns = {'Loan Agreement','Photograph'}
-    occupation_columns = {'Occupation', 'Occupation   '}
-    skip_columns = {'Borrower'}  # headings/duplicate names must not be overwritten
-    for p in iter_paragraphs(doc):
-        for col, label in mapping.items():
-            if col not in row.index or col in used or col in skip_columns:
+
+        # Handle tokens split across different Word runs.
+        full_text = paragraph_text(paragraph)
+
+        for token, value in replacements.items():
+            if token not in full_text:
                 continue
-            if col in occupation_columns and mark_choice(p, label, row[col], ['Salaried','Self-employed','Others']):
-                used.add(col)
-            elif col in yes_no_columns and mark_yes_no(p, label, row[col]):
-                used.add(col)
-            else:
-                append_after_label(p, label, clean(row[col]), used, col)
-    remove_yellow(doc)
-    doc.save(out_path)
 
-def convert_pdf(docx_path, out_dir):
-    pdf = Path(out_dir) / (Path(docx_path).stem + '.pdf')
-    office = shutil.which('libreoffice') or shutil.which('soffice')
-    if not office:
-        raise RuntimeError('LibreOffice is not installed. Confirm packages.txt is in the GitHub repository root and contains: libreoffice')
+            replaced_text = full_text.replace(token, value)
+
+            if paragraph.runs:
+                paragraph.runs[0].text = replaced_text
+
+                for extra_run in paragraph.runs[1:]:
+                    extra_run.text = ""
+
+            break
+
+
+def append_value_after_label(
+    paragraph,
+    label,
+    value,
+    column_name,
+    used_columns,
+):
+    """
+    Put Excel data immediately after the correct template label.
+    """
+
+    if column_name in used_columns:
+        return False
+
+    value = clean(value)
+
+    # Blank Excel data must leave the template unchanged.
+    if not value:
+        return False
+
+    full_text = paragraph_text(paragraph)
+
+    if label.lower() not in full_text.lower():
+        return False
+
+    if column_name in COLON_FIELDS:
+        ensure_colon_after_label(paragraph, label)
+        full_text = paragraph_text(paragraph)
+
+    for run in paragraph.runs:
+        label_position = run.text.lower().find(label.lower())
+
+        if label_position < 0:
+            continue
+
+        insertion_position = label_position + len(label)
+
+        remaining_text = run.text[insertion_position:]
+
+        colon_match = re.match(r"\s*:", remaining_text)
+
+        if colon_match:
+            insertion_position += colon_match.end()
+
+        # Avoid inserting the same value twice.
+        if value.lower() in full_text.lower():
+            used_columns.add(column_name)
+            return True
+
+        run.text = (
+            run.text[:insertion_position]
+            + " "
+            + value
+            + run.text[insertion_position:]
+        )
+
+        run.font.highlight_color = None
+        used_columns.add(column_name)
+
+        return True
+
+    # Word can split a label across several runs.
+    # Append value to the same paragraph without deleting formatting.
+    new_run = paragraph.add_run(" " + value)
+    new_run.bold = False
+    new_run.underline = False
+    new_run.font.highlight_color = None
+
+    used_columns.add(column_name)
+
+    return True
+
+
+# ============================================================
+# FILL ONE BORROWER WORD DOCUMENT
+# ============================================================
+
+def fill_borrower_document(
+    template_path,
+    row,
+    output_path,
+    mapping,
+):
+    document = Document(template_path)
+
+    remove_yellow_highlighting(document)
+    normalize_template_checkboxes(document)
+    replace_tokens(document, row)
+
+    used_columns = set()
+
+    for paragraph in iter_paragraphs(document):
+        for column_name, label in mapping.items():
+
+            if column_name not in row.index:
+                continue
+
+            if column_name in used_columns:
+                continue
+
+            if column_name in SKIP_COLUMNS:
+                continue
+
+            value = row[column_name]
+
+            # Occupation checkboxes
+            if column_name.strip() == "Occupation":
+                if mark_occupation(
+                    paragraph,
+                    label,
+                    value,
+                ):
+                    used_columns.add(column_name)
+
+                continue
+
+            # Yes / No checkboxes
+            if column_name in YES_NO_COLUMNS:
+                if mark_yes_no(
+                    paragraph,
+                    label,
+                    value,
+                ):
+                    used_columns.add(column_name)
+
+                continue
+
+            # Normal text fields
+            append_value_after_label(
+                paragraph=paragraph,
+                label=label,
+                value=value,
+                column_name=column_name,
+                used_columns=used_columns,
+            )
+
+    remove_yellow_highlighting(document)
+
+    document.save(output_path)
+
+
+# ============================================================
+# COMBINE WORD DOCUMENTS
+# ============================================================
+
+def add_page_break(document_path):
+    """
+    Add a page break to the end of one borrower document.
+    This keeps each borrower on a new page in the combined PDF.
+    """
+
+    document = Document(document_path)
+
+    paragraph = document.add_paragraph()
+    paragraph.add_run().add_break(WD_BREAK.PAGE)
+
+    document.save(document_path)
+
+
+def combine_word_documents(
+    document_paths,
+    output_path,
+    progress_callback=None,
+):
+    if not document_paths:
+        raise ValueError("No borrower documents were generated.")
+
+    master_document = Document(document_paths[0])
+    composer = Composer(master_document)
+
+    total_documents = len(document_paths)
+
+    for index, document_path in enumerate(
+        document_paths[1:],
+        start=2,
+    ):
+        composer.append(Document(document_path))
+
+        if progress_callback:
+            progress_callback(
+                index,
+                total_documents,
+                "Combining documents",
+            )
+
+    composer.save(output_path)
+
+
+# ============================================================
+# ONE-TIME LIBREOFFICE PDF CONVERSION
+# ============================================================
+
+def locate_libreoffice():
+    """
+    Find LibreOffice on Streamlit Cloud, Linux or Windows.
+    """
+
+    possible_commands = [
+        shutil.which("libreoffice"),
+        shutil.which("soffice"),
+        "/usr/bin/libreoffice",
+        "/usr/bin/soffice",
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ]
+
+    for command in possible_commands:
+        if command and Path(command).exists():
+            return str(command)
+
+    return None
+
+
+def convert_to_pdf_once(
+    combined_docx_path,
+    output_directory,
+):
+    office_command = locate_libreoffice()
+
+    if not office_command:
+        raise RuntimeError(
+            "LibreOffice is not installed. "
+            "Confirm that packages.txt is in the GitHub repository root "
+            "and contains the word: libreoffice"
+        )
+
+    expected_pdf = (
+        Path(output_directory)
+        / f"{Path(combined_docx_path).stem}.pdf"
+    )
+
     errors = []
-    for attempt in range(2):
-        profile = Path(tempfile.mkdtemp(prefix='lo_profile_'))
+
+    for attempt in range(1, 3):
+        profile_directory = Path(
+            tempfile.mkdtemp(prefix="lo_profile_")
+        )
+
         try:
-            cmd = [office, '-env:UserInstallation=file://' + str(profile), '--headless',
-                   '--convert-to', 'pdf:writer_pdf_Export', '--outdir', str(out_dir), str(docx_path)]
-            cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=180, env={**os.environ, 'HOME': str(profile)})
-            if pdf.exists() and pdf.stat().st_size > 0:
-                return pdf
-            errors.append(f'Attempt {attempt+1}, exit {cp.returncode}: {cp.stderr or cp.stdout}')
-            time.sleep(1)
+            command = [
+                office_command,
+                (
+                    "-env:UserInstallation=file://"
+                    + str(profile_directory)
+                ),
+                "--headless",
+                "--convert-to",
+                "pdf:writer_pdf_Export",
+                "--outdir",
+                str(output_directory),
+                str(combined_docx_path),
+            ]
+
+            environment = os.environ.copy()
+            environment["HOME"] = str(profile_directory)
+
+            completed = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=900,
+                env=environment,
+            )
+
+            if (
+                expected_pdf.exists()
+                and expected_pdf.stat().st_size > 0
+            ):
+                return expected_pdf
+
+            errors.append(
+                f"Attempt {attempt}, exit code "
+                f"{completed.returncode}: "
+                f"{completed.stderr or completed.stdout}"
+            )
+
+            time.sleep(2)
+
         finally:
-            shutil.rmtree(profile, ignore_errors=True)
-    raise RuntimeError('LibreOffice could not create the PDF. ' + ' | '.join(errors))
+            shutil.rmtree(
+                profile_directory,
+                ignore_errors=True,
+            )
 
-def make_outputs(excel_bytes, template_bytes, sheet_name, borrower_col, custom_mapping):
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td); xlsx=td/'data.xlsx'; tpl=td/'template.docx'; out=td/'out'; out.mkdir()
-        xlsx.write_bytes(excel_bytes); tpl.write_bytes(template_bytes)
-        df = pd.read_excel(xlsx, sheet_name=sheet_name, dtype=object, engine='openpyxl')
-        df = df.dropna(how='all').reset_index(drop=True)
-        if df.empty: raise ValueError('The selected sheet has no data rows.')
-        writer = PdfWriter(); zip_buffer = io.BytesIO(); log=[]
-        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as z:
-            for i, row in df.iterrows():
-                name=safe_name(row.get(borrower_col, f'Borrower_{i+1}'))
-                base=f'{i+1:04d}_{name}'
-                docx=out/f'{base}.docx'; fill_docx(tpl,row,docx,custom_mapping)
-                pdf=convert_pdf(docx,out)
-                for page in PdfReader(str(pdf)).pages: writer.add_page(page)
-                z.write(pdf, arcname=pdf.name)
-                log.append({'Row':i+2,'Borrower':name,'PDF':pdf.name,'Status':'Created'})
-            merged=td/'All_Borrowers_Combined.pdf'
-            with open(merged,'wb') as f: writer.write(f)
-            z.write(merged, arcname=merged.name)
-            log_df=pd.DataFrame(log); log_path=td/'Processing_Log.xlsx'; log_df.to_excel(log_path,index=False)
-            z.write(log_path,arcname=log_path.name)
-        return merged.read_bytes(), zip_buffer.getvalue(), pd.DataFrame(log)
+    raise RuntimeError(
+        "LibreOffice could not create the combined PDF. "
+        + " | ".join(errors)
+    )
 
-c1,c2=st.columns(2)
-with c1: excel=st.file_uploader('1. Upload Excel (.xlsx)',type=['xlsx'])
-with c2: template=st.file_uploader('2. Upload Word template (.docx)',type=['docx'])
-if excel and template:
-    raw=excel.getvalue(); xl=pd.ExcelFile(io.BytesIO(raw),engine='openpyxl')
-    sheet=st.selectbox('Excel sheet',xl.sheet_names)
-    preview=pd.read_excel(io.BytesIO(raw),sheet_name=sheet,nrows=8,engine='openpyxl')
-    st.dataframe(preview,use_container_width=True)
-    cols=list(preview.columns)
-    default_b=cols.index('Borrower Name') if 'Borrower Name' in cols else 0
-    borrower_col=st.selectbox('Column used for PDF file name',cols,index=default_b)
-    with st.expander('Column-to-Word label mapping (edit only if your template label is different)'):
-        mapping={}
-        for col in cols:
-            suggested=DEFAULT_LABELS.get(str(col),str(col).strip())
-            label=st.text_input(f'Excel: {col}',value=suggested,key=f'map_{col}')
-            if label.strip(): mapping[col]=label.strip()
-    remove_yellow_option=st.checkbox('Remove yellow highlighting from final PDFs',value=True,disabled=True)
-    st.info('The app removes yellow highlights/shading from the Word output before PDF conversion.')
-    if st.button('Generate all borrower PDFs',type='primary'):
-        try:
-            with st.spinner('Creating individual and combined PDFs...'):
-                merged, bundle, log=make_outputs(raw,template.getvalue(),sheet,borrower_col,mapping)
-            st.success(f'Completed {len(log)} borrower PDF(s).')
-            st.dataframe(log,use_container_width=True)
-            st.download_button('Download combined PDF',merged,'All_Borrowers_Combined.pdf','application/pdf',use_container_width=True)
-            st.download_button('Download ZIP (individual PDFs + combined PDF + log)',bundle,'Borrower_PDF_Output.zip','application/zip',use_container_width=True)
-        except Exception as e:
-            st.error(f'Could not generate files: {e}')
-            st.exception(e)
+
+# ============================================================
+# PROCESS COMPLETE EXCEL
+# ============================================================
+
+def generate_combined_pdf(
+    excel_bytes,
+    template_bytes,
+    sheet_name,
+    mapping,
+    start_row,
+    end_row,
+    progress_callback=None,
+):
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        temporary_directory = Path(temporary_directory)
+
+        excel_path = temporary_directory / "data.xlsx"
+        template_path = temporary_directory / "template.docx"
+
+        borrower_directory = (
+            temporary_directory / "borrower_documents"
+        )
+
+        borrower_directory.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        excel_path.write_bytes(excel_bytes)
+        template_path.write_bytes(template_bytes)
+
+        dataframe = pd.read_excel(
+            excel_path,
+            sheet_name=sheet_name,
+            dtype=object,
+            engine="openpyxl",
+        )
+
+        dataframe = dataframe.dropna(
+            how="all"
+        ).reset_index(drop=True)
+
+        if dataframe.empty:
+            raise ValueError(
+                "The selected Excel sheet has no data rows."
+            )
+
+        start_index = max(0, int(start_row) - 1)
+        end_index = min(
+            len(dataframe),
+            int(end_row),
+        )
+
+        selected_dataframe = dataframe.iloc[
+            start_index:end_index
+        ].reset_index(drop=True)
+
+        if selected_dataframe.empty:
+            raise ValueError(
+                "No Excel rows were selected."
+            )
+
+        borrower_documents = []
+        total_rows = len(selected_dataframe)
+
+        for index, row in selected_dataframe.iterrows():
+            output_docx = borrower_directory / (
+                f"borrower_{index + 1:05d}.docx"
+            )
+
+            fill_borrower_document(
+                template_path=template_path,
+                row=row,
+                output_path=output_docx,
+                mapping=mapping,
+            )
+
+            # Add page break except after the final borrower.
+            if index < total_rows - 1:
+                add_page_break(output_docx)
+
+            borrower_documents.append(output_docx)
+
+            if progress_callback:
+                progress_callback(
+                    index + 1,
+                    total_rows,
+                    "Preparing borrower records",
+                )
+
+        combined_docx = (
+            temporary_directory
+            / "All_Borrowers_Combined.docx"
+        )
+
+        combine_word_documents(
+            document_paths=borrower_documents,
+            output_path=combined_docx,
+            progress_callback=progress_callback,
+        )
+
+        if progress_callback:
+            progress_callback(
+                total_rows,
+                total_rows,
+                "Converting combined Word document to PDF",
+            )
+
+        combined_pdf = convert_to_pdf_once(
+            combined_docx_path=combined_docx,
+            output_directory=temporary_directory,
+        )
+
+        return (
+            combined_pdf.read_bytes(),
+            total_rows,
+        )
+
+
+# ============================================================
+# USER INTERFACE
+# ============================================================
+
+column1, column2 = st.columns(2)
+
+with column1:
+    excel_upload = st.file_uploader(
+        "1. Upload Excel file",
+        type=["xlsx"],
+    )
+
+with column2:
+    template_upload = st.file_uploader(
+        "2. Upload Word template",
+        type=["docx"],
+    )
+
+
+if excel_upload and template_upload:
+    excel_bytes = excel_upload.getvalue()
+    template_bytes = template_upload.getvalue()
+
+    try:
+        workbook = pd.ExcelFile(
+            io.BytesIO(excel_bytes),
+            engine="openpyxl",
+        )
+
+        selected_sheet = st.selectbox(
+            "Excel sheet",
+            workbook.sheet_names,
+        )
+
+        preview_dataframe = pd.read_excel(
+            io.BytesIO(excel_bytes),
+            sheet_name=selected_sheet,
+            dtype=object,
+            engine="openpyxl",
+        )
+
+        preview_dataframe = preview_dataframe.dropna(
+            how="all"
+        ).reset_index(drop=True)
+
+        total_excel_rows = len(preview_dataframe)
+
+        st.success(
+            f"Excel contains {total_excel_rows:,} data rows."
+        )
+
+        st.dataframe(
+            preview_dataframe.head(10),
+            use_container_width=True,
+        )
+
+        excel_columns = list(preview_dataframe.columns)
+
+        with st.expander(
+            "Column-to-Word mapping",
+            expanded=False,
+        ):
+            st.caption(
+                "Change a label only when the Word template "
+                "uses a different label."
+            )
+
+            mapping = {}
+
+            for column_name in excel_columns:
+                suggested_label = DEFAULT_LABELS.get(
+                    str(column_name),
+                    str(column_name).strip(),
+                )
+
+                label = st.text_input(
+                    f"Excel column: {column_name}",
+                    value=suggested_label,
+                    key=f"mapping_{column_name}",
+                )
+
+                if label.strip():
+                    mapping[column_name] = label.strip()
+
+        st.subheader("Rows to process")
+
+        row_column1, row_column2 = st.columns(2)
+
+        with row_column1:
+            start_row = st.number_input(
+                "Start data row",
+                min_value=1,
+                max_value=max(1, total_excel_rows),
+                value=1,
+                step=1,
+            )
+
+        with row_column2:
+            end_row = st.number_input(
+                "End data row",
+                min_value=1,
+                max_value=max(1, total_excel_rows),
+                value=min(total_excel_rows, 100),
+                step=1,
+            )
+
+        selected_count = max(
+            0,
+            int(end_row) - int(start_row) + 1,
+        )
+
+        st.info(
+            f"{selected_count:,} borrower record(s) will be processed. "
+            "For the first test, use 1 to 10 rows. "
+            "After verification, increase the row range."
+        )
+
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+
+        def update_progress(current, total, message):
+            if total <= 0:
+                percentage = 0
+            else:
+                percentage = min(
+                    100,
+                    int((current / total) * 100),
+                )
+
+            progress_bar.progress(percentage)
+
+            status_text.write(
+                f"{message}: {current:,} / {total:,}"
+            )
+
+        if st.button(
+            "Generate combined PDF",
+            type="primary",
+            use_container_width=True,
+        ):
+            if int(start_row) > int(end_row):
+                st.error(
+                    "Start row cannot be greater than end row."
+                )
+
+            else:
+                try:
+                    progress_bar.progress(0)
+                    status_text.write(
+                        "Starting document generation..."
+                    )
+
+                    combined_pdf_bytes, processed_rows = (
+                        generate_combined_pdf(
+                            excel_bytes=excel_bytes,
+                            template_bytes=template_bytes,
+                            sheet_name=selected_sheet,
+                            mapping=mapping,
+                            start_row=start_row,
+                            end_row=end_row,
+                            progress_callback=update_progress,
+                        )
+                    )
+
+                    progress_bar.progress(100)
+                    status_text.write("Completed")
+
+                    st.success(
+                        f"Combined PDF created successfully for "
+                        f"{processed_rows:,} borrower record(s)."
+                    )
+
+                    st.download_button(
+                        label="Download combined PDF",
+                        data=combined_pdf_bytes,
+                        file_name=(
+                            f"All_Borrowers_"
+                            f"{int(start_row)}_to_"
+                            f"{int(end_row)}.pdf"
+                        ),
+                        mime="application/pdf",
+                        type="primary",
+                        use_container_width=True,
+                    )
+
+                except subprocess.TimeoutExpired:
+                    st.error(
+                        "PDF conversion exceeded 15 minutes. "
+                        "Please process a smaller row range."
+                    )
+
+                except Exception as error:
+                    st.error(
+                        f"Could not generate the combined PDF: {error}"
+                    )
+
+                    st.exception(error)
+
+    except Exception as error:
+        st.error(
+            f"Could not read the Excel file: {error}"
+        )
+
 else:
-    st.info('Upload both files to continue. Excel row 1 must contain column headers; each following row creates one borrower PDF.')
+    st.info(
+        "Upload both the Excel file and Word template to continue."
+    )
